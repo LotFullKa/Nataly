@@ -141,6 +141,18 @@ async def cmd_whois(message: Message) -> None:
     await message.answer(result)
 
 
+@dp.message(Command("web"))
+async def cmd_web(message: Message) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Использование: `/web запрос в интернет`")
+        return
+    query = parts[1].strip()
+    await message.answer("Ищу в интернете через Tavily...")
+    result = await llm_client.web_search(query)
+    await message.answer(result)
+
+
 # ---------------------------------------------------------------------------
 # Мультимодальные хэндлеры
 # ---------------------------------------------------------------------------

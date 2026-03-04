@@ -160,6 +160,25 @@ _fn_get_contact_info = FunctionDeclaration(
     },
 )
 
+_fn_web_search = FunctionDeclaration(
+    name="web_search",
+    description="Сделать веб-поиск по запросу пользователя через Tavily.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Поисковый запрос.",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Максимум источников (по умолчанию 5).",
+            },
+        },
+        "required": ["query"],
+    },
+)
+
 _google_tools = Tool(
     function_declarations=[
         _fn_get_today_events,
@@ -168,6 +187,7 @@ _google_tools = Tool(
         _fn_list_tasks,
         _fn_get_recent_emails,
         _fn_get_contact_info,
+        _fn_web_search,
     ]
 )
 
@@ -175,7 +195,13 @@ _google_tools = Tool(
 async def _execute_tool(name: str, args: dict[str, Any]) -> str:
     """Выполнить инструмент по имени и вернуть текстовый результат."""
     try:
-        from services import google_calendar, google_tasks, google_gmail, google_people
+        from services import (
+            google_calendar,
+            google_tasks,
+            google_gmail,
+            google_people,
+            tavily_search,
+        )
 
         if name == "get_today_events":
             events = await asyncio.to_thread(
@@ -254,6 +280,18 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str:
                 lines.append(" — ".join(parts))
             return "Найдены контакты:\n" + "\n".join(lines)
 
+        if name == "web_search":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "Пустой запрос для веб-поиска."
+            max_results = int(args.get("max_results", 5) or 5)
+            summary = await asyncio.to_thread(
+                tavily_search.search_summary,
+                query,
+                max_results,
+            )
+            return summary
+
         return f"Неизвестный инструмент: {name}"
 
     except Exception as e:
@@ -287,6 +325,12 @@ async def get_recent_emails(max_results: int = 10, query: str | None = None) -> 
 async def get_contact_info(query: str) -> str:
     """Прямой вызов поиска контакта (для Telegram-команды /whois)."""
     return await _execute_tool("get_contact_info", {"query": query})
+
+
+async def web_search(query: str, max_results: int = 5) -> str:
+    """Прямой вызов веб-поиска (для Telegram-команды /web)."""
+    args: dict[str, Any] = {"query": query, "max_results": max_results}
+    return await _execute_tool("web_search", args)
 
 
 async def init() -> None:
