@@ -247,6 +247,57 @@ def get_dialog_for_date(user_id: int, date_str: str) -> List[Dict[str, Any]]:
     return items
 
 
+def get_dialog_range(
+    user_id: int, start_date: str, end_date: str
+) -> List[Dict[str, Any]]:
+    """
+    Возвращает реплики за диапазон дат [start_date, end_date] (ISO-формат YYYY-MM-DD).
+    Результат: [{role, text, timestamp, date}, ...] отсортированный по времени.
+    """
+    cutoff = int(
+        (datetime.now(timezone.utc) - timedelta(days=HISTORY_TTL_DAYS)).timestamp()
+    )
+
+    client = _get_client()
+    try:
+        collection = client.get_collection(
+            name=HISTORY_COLLECTION,
+            embedding_function=_embedding_fn,
+        )
+    except Exception:
+        return []
+
+    res = collection.get(
+        where={
+            "$and": [
+                {"user_id": user_id},
+                {"date": {"$gte": start_date}},
+                {"date": {"$lte": end_date}},
+                {"timestamp": {"$gte": cutoff}},
+            ]
+        },
+        include=["documents", "metadatas"],
+    )
+
+    docs = res.get("documents") or []
+    metas = res.get("metadatas") or []
+
+    items: List[Dict[str, Any]] = []
+    for doc, meta in zip(docs, metas):
+        text = doc if isinstance(doc, str) else (doc[0] if doc else "")
+        items.append(
+            {
+                "role": meta.get("role", "user"),
+                "text": text,
+                "timestamp": meta.get("timestamp", 0),
+                "date": meta.get("date", ""),
+            }
+        )
+
+    items.sort(key=lambda x: x["timestamp"])
+    return items
+
+
 def build_memory_context(query: str, user_id: int) -> Optional[str]:
     """
     Собирает единый блок памяти для вставки в промпт:
