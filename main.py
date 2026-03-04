@@ -103,6 +103,24 @@ async def cmd_model(message: Message) -> None:
     await message.answer(f"Модель переключена на `{requested}` ({title}).")
 
 
+@dp.message(Command("today_events"))
+async def cmd_today_events(message: Message) -> None:
+    await message.answer("Загружаю события на сегодня...")
+    result = await llm_client.get_today_events()
+    await message.answer(result)
+
+
+@dp.message(Command("add_task"))
+async def cmd_add_task(message: Message) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Использование: `/add_task Название задачи`")
+        return
+    title = parts[1].strip()
+    result = await llm_client.create_task(title)
+    await message.answer(result)
+
+
 # ---------------------------------------------------------------------------
 # Обработка текстовых сообщений
 # ---------------------------------------------------------------------------

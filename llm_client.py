@@ -7,6 +7,7 @@ llm_client.py — единый модуль для работы с LLM (Gemini, 
 - init() — инициализация моделей и базы знаний
 - available_models() / get_user_model() / set_user_model() — управление моделями
 - reset_session(user_id) — сброс сессии
+- get_today_events() / create_task() — прямые обёртки Google-инструментов
 """
 
 from __future__ import annotations
@@ -16,10 +17,12 @@ import logging
 import os
 import uuid
 from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import google.generativeai as genai
+from google.generativeai.types import FunctionDeclaration, Tool
 from anthropic import AsyncAnthropic
 
 import llm_config
@@ -72,7 +75,140 @@ def _build_gemini_model() -> genai.GenerativeModel:
     return genai.GenerativeModel(
         model_name=GEMINI_MODEL,
         system_instruction=_load_soul(),
+        tools=[_google_tools],
     )
+
+
+# ---------------------------------------------------------------------------
+# Google-инструменты (function calling)
+# ---------------------------------------------------------------------------
+
+_fn_get_today_events = FunctionDeclaration(
+    name="get_today_events",
+    description="Получить список событий из Google Calendar на сегодня.",
+    parameters={"type": "object", "properties": {}},
+)
+
+_fn_get_events_for_date = FunctionDeclaration(
+    name="get_events_for_date",
+    description="Получить события из Google Calendar на указанную дату.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "date": {
+                "type": "string",
+                "description": "Дата в формате YYYY-MM-DD",
+            }
+        },
+        "required": ["date"],
+    },
+)
+
+_fn_create_task = FunctionDeclaration(
+    name="create_task",
+    description="Создать задачу в Google Tasks.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Название задачи"},
+            "notes": {"type": "string", "description": "Описание / заметки (опционально)"},
+            "due_date": {
+                "type": "string",
+                "description": "Дедлайн в формате YYYY-MM-DD (опционально)",
+            },
+        },
+        "required": ["title"],
+    },
+)
+
+_fn_list_tasks = FunctionDeclaration(
+    name="list_tasks",
+    description="Показать текущие задачи из Google Tasks.",
+    parameters={"type": "object", "properties": {}},
+)
+
+_google_tools = Tool(
+    function_declarations=[
+        _fn_get_today_events,
+        _fn_get_events_for_date,
+        _fn_create_task,
+        _fn_list_tasks,
+    ]
+)
+
+
+async def _execute_tool(name: str, args: dict[str, Any]) -> str:
+    """Выполнить инструмент по имени и вернуть текстовый результат."""
+    try:
+        from services import google_calendar, google_tasks
+
+        if name == "get_today_events":
+            events = await asyncio.to_thread(
+                google_calendar.list_events_for_date, date.today()
+            )
+            if not events:
+                return "На сегодня в календаре ничего нет."
+            lines = []
+            for e in events:
+                t = e.start.strftime("%H:%M") if e.start and not e.all_day else "весь день"
+                lines.append(f"• {t}: {e.summary}")
+            return "События на сегодня:\n" + "\n".join(lines)
+
+        if name == "get_events_for_date":
+            target = date.fromisoformat(args["date"])
+            events = await asyncio.to_thread(
+                google_calendar.list_events_for_date, target
+            )
+            if not events:
+                return f"На {args['date']} событий нет."
+            lines = []
+            for e in events:
+                t = e.start.strftime("%H:%M") if e.start and not e.all_day else "весь день"
+                lines.append(f"• {t}: {e.summary}")
+            return f"События на {args['date']}:\n" + "\n".join(lines)
+
+        if name == "create_task":
+            due = None
+            if args.get("due_date"):
+                due = datetime.fromisoformat(args["due_date"])
+            task = await asyncio.to_thread(
+                google_tasks.add_task,
+                title=args["title"],
+                notes=args.get("notes"),
+                due=due,
+            )
+            return f"Задача создана: {task.title} (id: {task.id})"
+
+        if name == "list_tasks":
+            tasks = await asyncio.to_thread(google_tasks.list_tasks)
+            if not tasks:
+                return "Список задач пуст."
+            lines = [
+                f"{'✅' if t.status == 'completed' else '⬜'} {t.title}"
+                for t in tasks
+            ]
+            return "Задачи:\n" + "\n".join(lines)
+
+        return f"Неизвестный инструмент: {name}"
+
+    except Exception as e:
+        logger.error("Ошибка при выполнении инструмента %s: %s", name, e)
+        return f"Ошибка при выполнении {name}: {e}"
+
+
+async def get_today_events() -> str:
+    """Прямой вызов инструмента (для Telegram-команды /today_events)."""
+    return await _execute_tool("get_today_events", {})
+
+
+async def create_task(title: str, notes: str | None = None, due_date: str | None = None) -> str:
+    """Прямой вызов инструмента (для Telegram-команды /add_task)."""
+    args: dict[str, Any] = {"title": title}
+    if notes:
+        args["notes"] = notes
+    if due_date:
+        args["due_date"] = due_date
+    return await _execute_tool("create_task", args)
 
 
 async def init() -> None:
@@ -187,6 +323,34 @@ async def _ask_gemini(user_id: int, user_text: str) -> str:
 
     try:
         response = await asyncio.to_thread(chat.send_message, user_text)
+
+        # Function calling loop: если модель вызвала инструмент — выполняем и отправляем результат
+        max_rounds = 5
+        for _ in range(max_rounds):
+            fc = response.candidates[0].content.parts[0]
+            if not hasattr(fc, "function_call") or not fc.function_call.name:
+                break
+
+            fn_name = fc.function_call.name
+            fn_args = dict(fc.function_call.args) if fc.function_call.args else {}
+            logger.info("Gemini вызвал инструмент: %s(%s)", fn_name, fn_args)
+
+            tool_result = await _execute_tool(fn_name, fn_args)
+
+            from google.protobuf.struct_pb2 import Struct
+            result_struct = Struct()
+            result_struct.update({"result": tool_result})
+
+            response = await asyncio.to_thread(
+                chat.send_message,
+                genai.protos.Part(
+                    function_response=genai.protos.FunctionResponse(
+                        name=fn_name,
+                        response=result_struct,
+                    )
+                ),
+            )
+
         answer = _safe_gemini_text(response) or (
             "Не получил текстовый ответ от модели. Попробуй перефразировать."
         )
