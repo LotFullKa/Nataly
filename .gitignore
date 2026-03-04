@@ -6,7 +6,6 @@ __pycache__/
 *.pyc
 *.pyo
 .DS_Store
-n8n_workflows.json
 venv/
 .venv/
 token.json
