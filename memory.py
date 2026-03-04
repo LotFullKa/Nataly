@@ -8,18 +8,22 @@ memory.py — Модуль долгосрочной памяти на базе C
 """
 
 import os
+import time
 import hashlib
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict, Any
 
 import chromadb
+from chromadb.config import Settings
 from chromadb.utils import embedding_functions
 
 logger = logging.getLogger(__name__)
 
+
 # Папка с корпусом знаний (в Docker можно смонтировать сюда Obsidian vault)
-KNOWLEDGE_DIR = Path(os.environ.get("KNOWLEDGE_PATH", "knowledge"))
+KNOWLEDGE_DIR = Path(os.environ.get("OBSIDIAN_VAULT_PATH", "knowledge"))
 CHROMA_PATH = Path("chroma_db")
 
 # Папки внутри knowledge, которые не индексируем (служебные папки Obsidian и т.п.)
@@ -28,13 +32,19 @@ KNOWLEDGE_SKIP_DIRS = {".obsidian", ".trash", ".git"}
 KNOWLEDGE_COLLECTION = "knowledge_base"
 HISTORY_COLLECTION = "dialog_history"
 
+# TTL для истории диалогов (по умолчанию ~4 месяца)
+HISTORY_TTL_DAYS = int(os.environ.get("HISTORY_TTL_DAYS", str(4 * 30)))
+
 # Используем встроенную модель ChromaDB (all-MiniLM-L6-v2 через sentence-transformers)
 _embedding_fn = embedding_functions.DefaultEmbeddingFunction()
 
 
 def _get_client() -> chromadb.PersistentClient:
     CHROMA_PATH.mkdir(exist_ok=True)
-    return chromadb.PersistentClient(path=str(CHROMA_PATH))
+    return chromadb.PersistentClient(
+        path=str(CHROMA_PATH),
+        settings=Settings(anonymized_telemetry=False),
+    )
 
 
 def _chunk_text(text: str, chunk_size: int = 512, overlap: int = 64) -> list[str]:
@@ -55,6 +65,7 @@ def _file_hash(path: Path) -> str:
 # ---------------------------------------------------------------------------
 # Публичный API
 # ---------------------------------------------------------------------------
+
 
 def load_knowledge_base() -> int:
     """
@@ -77,7 +88,10 @@ def load_knowledge_base() -> int:
     for ext in ("*.txt", "*.md"):
         for path in KNOWLEDGE_DIR.rglob(ext):
             # Пропускаем файлы внутри служебных папок
-            if any(part in KNOWLEDGE_SKIP_DIRS for part in path.relative_to(KNOWLEDGE_DIR).parts):
+            if any(
+                part in KNOWLEDGE_SKIP_DIRS
+                for part in path.relative_to(KNOWLEDGE_DIR).parts
+            ):
                 continue
             files.append(path)
 
@@ -133,6 +147,10 @@ def search_knowledge(query: str, n_results: int = 5) -> list[str]:
 
 def save_dialog_turn(user_id: int, role: str, text: str, turn_id: str) -> None:
     """Сохраняет одну реплику диалога в историю."""
+    now = datetime.now(timezone.utc)
+    ts = int(now.timestamp())
+    date_str = now.date().isoformat()
+
     client = _get_client()
     collection = client.get_or_create_collection(
         name=HISTORY_COLLECTION,
@@ -142,12 +160,23 @@ def save_dialog_turn(user_id: int, role: str, text: str, turn_id: str) -> None:
     collection.add(
         documents=[text],
         ids=[turn_id],
-        metadatas=[{"user_id": user_id, "role": role}],
+        metadatas=[
+            {
+                "user_id": user_id,
+                "role": role,
+                "timestamp": ts,
+                "date": date_str,
+            }
+        ],
     )
 
 
 def search_history(query: str, user_id: int, n_results: int = 5) -> list[str]:
     """Семантический поиск по истории диалогов конкретного пользователя."""
+    cutoff = int(
+        (datetime.now(timezone.utc) - timedelta(days=HISTORY_TTL_DAYS)).timestamp()
+    )
+
     client = _get_client()
     try:
         collection = client.get_collection(
@@ -164,9 +193,58 @@ def search_history(query: str, user_id: int, n_results: int = 5) -> list[str]:
     results = collection.query(
         query_texts=[query],
         n_results=min(n_results, count),
-        where={"user_id": user_id},
+        where={
+            "$and": [
+                {"user_id": user_id},
+                {"timestamp": {"$gte": cutoff}},
+            ]
+        },
     )
     return results["documents"][0] if results["documents"] else []
+
+
+def get_dialog_for_date(user_id: int, date_str: str) -> List[Dict[str, Any]]:
+    """
+    Возвращает список реплик за указанную дату для пользователя:
+    [{role, text, timestamp}, ...] в хронологическом порядке.
+    Учитывается TTL (старые данные игнорируются).
+    """
+    cutoff = int(
+        (datetime.now(timezone.utc) - timedelta(days=HISTORY_TTL_DAYS)).timestamp()
+    )
+
+    client = _get_client()
+    try:
+        collection = client.get_collection(
+            name=HISTORY_COLLECTION,
+            embedding_function=_embedding_fn,
+        )
+    except Exception:
+        return []
+
+    res = collection.get(
+        where={
+            "$and": [
+                {"user_id": user_id},
+                {"date": date_str},
+                {"timestamp": {"$gte": cutoff}},
+            ]
+        },
+        include=["documents", "metadatas"],
+    )
+
+    docs = res.get("documents") or []
+    metas = res.get("metadatas") or []
+
+    items: List[Dict[str, Any]] = []
+    for doc, meta in zip(docs, metas):
+        text = doc if isinstance(doc, str) else (doc[0] if doc else "")
+        ts = meta.get("timestamp", 0)
+        role = meta.get("role", "user")
+        items.append({"role": role, "text": text, "timestamp": ts})
+
+    items.sort(key=lambda x: x["timestamp"])
+    return items
 
 
 def build_memory_context(query: str, user_id: int) -> Optional[str]:

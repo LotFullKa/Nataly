@@ -1,7 +1,14 @@
 .env
 chroma_db/
 __pycache__/
+.mypy_cache/
+.pytest_cache/
 *.pyc
 *.pyo
 .DS_Store
 n8n_workflows.json
+venv/
+.venv/
+token.json
+client_secret.json
+google-tokens/

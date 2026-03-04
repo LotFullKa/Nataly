@@ -1,34 +1,33 @@
 """
-main.py — Telegram-бот Nataly на базе aiogram 3.x и Google Gemini API.
+main.py — Telegram-бот Nataly (aiogram 3.x, Google Gemini, Anthropic Claude).
 
-Архитектура запроса:
-1. Получаем сообщение пользователя
-2. Ищем релевантный контекст в ChromaDB (memory.py)
-3. Формируем промпт: [MEMORY блок] + история сессии + новое сообщение
-4. Отправляем в Gemini с system_instruction из SOUL.md + инструменты n8n
-5. Если Gemini вызывает функцию trigger_n8n_workflow — выполняем, возвращаем результат
-6. Сохраняем реплику в ChromaDB и возвращаем ответ
+Поток обработки сообщения:
+1. Получаем текст пользователя
+2. Извлекаем релевантный контекст из ChromaDB (memory.py)
+3. Формируем промпт: [MEMORY] + история сессии + новое сообщение
+4. Отправляем в выбранный LLM (system_instruction из SOUL.md)
+5. Сохраняем реплику в сессию и ChromaDB, возвращаем ответ
 """
 
 import asyncio
-import json
 import logging
 import os
 import uuid
 from collections import defaultdict
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
-from aiogram.types import Message
-from aiogram.enums import ParseMode
-from aiogram.client.default import DefaultBotProperties
 import google.generativeai as genai
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import Message
+from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 
+import journal
+import llm_config
 import memory
-import n8n
-import webhook_server
 
 load_dotenv()
 
@@ -44,14 +43,16 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 SESSION_MAX_TURNS = int(os.environ.get("SESSION_MAX_TURNS", "20"))
 
 SOUL_PATH = Path("SOUL.md")
 
 # ---------------------------------------------------------------------------
-# Загрузка системной инструкции
+# Системная инструкция
 # ---------------------------------------------------------------------------
+
 
 def load_soul() -> str:
     if not SOUL_PATH.exists():
@@ -61,88 +62,94 @@ def load_soul() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gemini — модель и инструменты n8n
+# LLM-клиенты
 # ---------------------------------------------------------------------------
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Определение функции trigger_n8n_workflow для Gemini function calling.
-# Описание динамически обновляется при перезагрузке воркфлоу.
-_N8N_FUNCTION_DECL = genai.protos.FunctionDeclaration(
-    name="trigger_n8n_workflow",
-    description=(
-        "Запускает n8n-автоматизацию по имени. Используй, когда пользователь просит "
-        "что-то автоматизировать: напомнить, отправить письмо, создать задачу, "
-        "записать в Notion, добавить в календарь и т.п. "
-        "Список доступных воркфлоу смотри в системной инструкции."
-    ),
-    parameters=genai.protos.Schema(
-        type=genai.protos.Type.OBJECT,
-        properties={
-            "workflow_name": genai.protos.Schema(
-                type=genai.protos.Type.STRING,
-                description="Имя воркфлоу из конфига (например: 'send_email', 'create_reminder')",
-            ),
-            "payload": genai.protos.Schema(
-                type=genai.protos.Type.STRING,
-                description="Данные для воркфлоу в виде JSON-строки (например: '{\"text\": \"купить молоко\", \"time\": \"18:00\"}')",
-            ),
-        },
-        required=["workflow_name"],
-    ),
+_anthropic_client: AsyncAnthropic | None = (
+    AsyncAnthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 )
 
-_N8N_TOOL = genai.protos.Tool(function_declarations=[_N8N_FUNCTION_DECL])
-
-# Глобальный экземпляр модели. Пересоздаётся при reload_workflows, чтобы
-# обновить описание доступных воркфлоу в системной инструкции.
-_gemini_model: genai.GenerativeModel = None  # type: ignore[assignment]
+SUPPORTED_MODELS: dict[str, dict] = llm_config.get_models()
+DEFAULT_MODEL_KEY: str = llm_config.get_default_model_key(SUPPORTED_MODELS)
 
 
-def _build_model() -> genai.GenerativeModel:
-    soul = load_soul()
-    system_instruction = soul + n8n.build_tools_description()
-    workflows = n8n.get_workflows()
-    tools = [_N8N_TOOL] if workflows else []
+def _build_gemini_model() -> genai.GenerativeModel:
     return genai.GenerativeModel(
         model_name=GEMINI_MODEL,
-        system_instruction=system_instruction,
-        tools=tools or None,
+        system_instruction=load_soul(),
     )
 
 
+_gemini_model: genai.GenerativeModel = _build_gemini_model()
+
 # ---------------------------------------------------------------------------
-# Сессионная история (in-memory, на пользователя)
+# Управление моделями
 # ---------------------------------------------------------------------------
 
-# {user_id: [{"role": "user"|"model", "parts": [str]}, ...]}
+_user_models: dict[int, str] = {}
+
+
+def _available_models() -> dict[str, dict]:
+    return {
+        key: cfg
+        for key, cfg in SUPPORTED_MODELS.items()
+        if not (cfg.get("provider") == "anthropic" and not ANTHROPIC_API_KEY)
+    }
+
+
+def _default_model_key() -> str:
+    models = _available_models()
+    if DEFAULT_MODEL_KEY in models:
+        return DEFAULT_MODEL_KEY
+    return next(iter(models), "gemini-flash")
+
+
+def _get_user_model(user_id: int) -> str:
+    if user_id not in _user_models:
+        _user_models[user_id] = _default_model_key()
+    return _user_models[user_id]
+
+
+# ---------------------------------------------------------------------------
+# Сессионная история
+# ---------------------------------------------------------------------------
+
 _sessions: dict[int, list[dict]] = defaultdict(list)
 
 
-def _trim_session(user_id: int) -> None:
+def _append_to_session(user_id: int, user_text: str, answer: str) -> None:
+    _sessions[user_id].append({"role": "user", "parts": [user_text]})
+    _sessions[user_id].append({"role": "model", "parts": [answer]})
+
     history = _sessions[user_id]
     if len(history) > SESSION_MAX_TURNS * 2:
         _sessions[user_id] = history[-(SESSION_MAX_TURNS * 2):]
 
 
+def _save_turn_to_memory(user_id: int, user_text: str, answer: str) -> None:
+    base = str(uuid.uuid4())
+    memory.save_dialog_turn(user_id, "user", user_text, f"{base}_u")
+    memory.save_dialog_turn(user_id, "model", answer, f"{base}_m")
+
+
+def _memory_prefix(query: str, user_id: int) -> list[dict]:
+    ctx = memory.build_memory_context(query, user_id)
+    if not ctx:
+        return []
+    return [
+        {"role": "user", "parts": [ctx]},
+        {"role": "model", "parts": ["Понял, учту этот контекст в нашем разговоре."]},
+    ]
+
+
 # ---------------------------------------------------------------------------
-# Gemini: function calling helpers
+# Запросы к LLM
 # ---------------------------------------------------------------------------
 
-def _extract_function_call(response) -> tuple[str, dict] | None:
-    """Извлекает первый function_call из ответа Gemini, если есть."""
-    try:
-        for part in response.candidates[0].content.parts:
-            if hasattr(part, "function_call") and part.function_call.name:
-                fc = part.function_call
-                return fc.name, dict(fc.args)
-    except (IndexError, AttributeError):
-        pass
-    return None
 
-
-def _safe_text(response) -> str:
-    """Извлекает текст из ответа Gemini, обходя блокировки safety."""
+def _safe_gemini_text(response) -> str:
     try:
         return response.text
     except Exception:
@@ -154,108 +161,164 @@ def _safe_text(response) -> str:
         return ""
 
 
-async def _execute_gemini_function(fn_name: str, args: dict) -> str:
-    """Выполняет функцию, запрошенную Gemini, и возвращает строку-результат."""
-    if fn_name == "trigger_n8n_workflow":
-        workflow_name = args.get("workflow_name", "")
-        payload_raw = args.get("payload", "{}")
-
-        try:
-            payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
-        except json.JSONDecodeError:
-            payload = {"data": payload_raw}
-
-        result = await n8n.trigger_workflow(workflow_name, payload)
-        if result is None:
-            available = n8n.list_workflow_names()
-            return json.dumps(
-                {"error": f"Workflow '{workflow_name}' не найден.", "available": available},
-                ensure_ascii=False,
-            )
-        return json.dumps(result, ensure_ascii=False, default=str)
-
-    return json.dumps({"error": f"Неизвестная функция: {fn_name}"})
-
-
-async def _run_gemini_chat(chat, user_text: str) -> str:
-    """
-    Отправляет сообщение и обрабатывает цикл function calling.
-    Возвращает финальный текстовый ответ.
-    """
-    response = await asyncio.to_thread(chat.send_message, user_text)
-
-    # Цикл: Gemini может вызывать несколько функций подряд
-    for _ in range(5):
-        fc = _extract_function_call(response)
-        if fc is None:
-            break
-
-        fn_name, fn_args = fc
-        logger.info(f"Gemini вызывает функцию: {fn_name}({fn_args})")
-
-        fn_result = await _execute_gemini_function(fn_name, fn_args)
-        logger.info(f"Результат функции {fn_name}: {fn_result[:200]}")
-
-        # Отправляем результат обратно в Gemini
-        response = await asyncio.to_thread(
-            chat.send_message,
-            genai.protos.Content(
-                parts=[
-                    genai.protos.Part(
-                        function_response=genai.protos.FunctionResponse(
-                            name=fn_name,
-                            response={"result": fn_result},
-                        )
-                    )
-                ]
-            ),
-        )
-
-    return _safe_text(response)
-
-
-# ---------------------------------------------------------------------------
-# Основная функция запроса к Gemini
-# ---------------------------------------------------------------------------
-
 async def ask_gemini(user_id: int, user_text: str) -> str:
-    """
-    Строит промпт с контекстом памяти и отправляет в Gemini.
-    Возвращает текстовый ответ (после возможных function calls).
-    """
-    memory_context = memory.build_memory_context(user_text, user_id)
-
-    extra_history: list[dict] = []
-    if memory_context:
-        extra_history = [
-            {"role": "user", "parts": [memory_context]},
-            {"role": "model", "parts": ["Понял, учту этот контекст в нашем разговоре."]},
-        ]
-
-    full_history = extra_history + _sessions[user_id]
-    chat = _gemini_model.start_chat(history=full_history)
+    history = _memory_prefix(user_text, user_id) + _sessions[user_id]
+    chat = _gemini_model.start_chat(history=history)
 
     try:
-        answer = await _run_gemini_chat(chat, user_text)
-        if not answer:
-            answer = "Не получил текстовый ответ от модели. Попробуй перефразировать."
+        response = await asyncio.to_thread(chat.send_message, user_text)
+        answer = _safe_gemini_text(response) or (
+            "Не получил текстовый ответ от модели. Попробуй перефразировать."
+        )
     except Exception as e:
-        logger.error(f"Ошибка Gemini: {e}")
+        logger.error("Ошибка Gemini: %s", e)
         answer = "Произошла ошибка при обращении к модели. Попробуй ещё раз."
 
-    _sessions[user_id].append({"role": "user", "parts": [user_text]})
-    _sessions[user_id].append({"role": "model", "parts": [answer]})
-    _trim_session(user_id)
-
-    turn_base = str(uuid.uuid4())
-    memory.save_dialog_turn(user_id, "user", user_text, f"{turn_base}_u")
-    memory.save_dialog_turn(user_id, "model", answer, f"{turn_base}_m")
-
+    _append_to_session(user_id, user_text, answer)
+    _save_turn_to_memory(user_id, user_text, answer)
     return answer
 
 
+async def ask_claude(user_id: int, user_text: str) -> str:
+    if not _anthropic_client:
+        return "Модель Anthropic не настроена. Проверь переменную ANTHROPIC_API_KEY."
+
+    messages: list[dict] = []
+
+    for item in _memory_prefix(user_text, user_id):
+        role = "user" if item["role"] == "user" else "assistant"
+        messages.append({"role": role, "content": item["parts"][0]})
+
+    for item in _sessions[user_id]:
+        role = "user" if item.get("role") == "user" else "assistant"
+        text = " ".join(str(p) for p in (item.get("parts") or []))
+        if text:
+            messages.append({"role": role, "content": text})
+
+    messages.append({"role": "user", "content": user_text})
+
+    anthropic_messages = [
+        {"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
+        for m in messages
+    ]
+
+    model_name = SUPPORTED_MODELS["claude-haiku"]["model_name"]
+
+    try:
+        response = await _anthropic_client.messages.create(
+            model=model_name,
+            max_tokens=1024,
+            system=load_soul(),
+            messages=anthropic_messages,
+        )
+        chunks = [
+            p.text
+            for p in (getattr(response, "content", []) or [])
+            if getattr(p, "type", None) == "text" and getattr(p, "text", None)
+        ]
+        answer = "\n".join(chunks).strip() or (
+            "Не получил текстовый ответ от модели Anthropic. Попробуй перефразировать."
+        )
+    except Exception as e:
+        logger.error("Ошибка Anthropic: %s", e)
+        answer = "Произошла ошибка при обращении к модели Anthropic. Попробуй ещё раз."
+
+    _append_to_session(user_id, user_text, answer)
+    _save_turn_to_memory(user_id, user_text, answer)
+    return answer
+
+
+async def ask_chat_model(user_id: int, user_text: str) -> str:
+    """
+    Единая точка входа для чат-запросов.
+    Выбор конкретного бэкенда делается по текущей модели пользователя.
+    """
+    model_key = _get_user_model(user_id)
+    provider = _available_models().get(model_key, {}).get("provider", "gemini")
+
+    if provider == "anthropic":
+        return await ask_claude(user_id, user_text)
+    return await ask_gemini(user_id, user_text)
+
+
+async def generate_with_current_model(user_id: int, prompt: str) -> str:
+    """
+    Генерация текста текущей моделью без побочных эффектов:
+    история сессии и ChromaDB не изменяются.
+    """
+    model_key = _get_user_model(user_id)
+    provider = _available_models().get(model_key, {}).get("provider", "gemini")
+
+    try:
+        if provider == "anthropic":
+            if not _anthropic_client:
+                return (
+                    "Модель Anthropic не настроена. "
+                    "Проверь переменную ANTHROPIC_API_KEY."
+                )
+
+            model_name = SUPPORTED_MODELS["claude-haiku"]["model_name"]
+            response = await _anthropic_client.messages.create(
+                model=model_name,
+                max_tokens=1024,
+                system=load_soul(),
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": prompt}],
+                    }
+                ],
+            )
+
+            parts = getattr(response, "content", []) or []
+            chunks: list[str] = []
+            for part in parts:
+                text = (
+                    getattr(part, "text", None)
+                    if getattr(part, "type", None) == "text"
+                    else None
+                )
+                if not text and isinstance(part, dict) and part.get("type") == "text":
+                    text = part.get("text")
+                if text:
+                    chunks.append(text)
+            return "\n".join(chunks).strip()
+
+        # По умолчанию — Gemini
+        response = await asyncio.to_thread(_gemini_model.generate_content, prompt)
+        return _safe_gemini_text(response)
+
+    except Exception as e:
+        logger.error("Ошибка LLM при генерации текста: %s", e)
+        return ""
+
+
 # ---------------------------------------------------------------------------
-# Aiogram: бот и хэндлеры
+# Генерация дневника
+# ---------------------------------------------------------------------------
+
+
+async def generate_daily_journal(
+    user_id: int, target_date: str | None = None
+) -> tuple[str, str]:
+    date_str, timeline = journal.build_daily_timeline(user_id, target_date)
+
+    if not timeline:
+        content = f"За {date_str} не было заметного диалога."
+        journal.write_journal_file(date_str, content)
+        return date_str, content
+
+    prompt = journal.build_journal_prompt(date_str, timeline)
+    content = await generate_with_current_model(user_id, prompt)
+    if not content:
+        content = f"За {date_str} не удалось собрать содержательную запись."
+
+    journal.write_journal_file(date_str, content)
+    return date_str, content
+
+
+# ---------------------------------------------------------------------------
+# Telegram-бот
 # ---------------------------------------------------------------------------
 
 bot = Bot(
@@ -268,21 +331,17 @@ dp = Dispatcher()
 @dp.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     name = message.from_user.first_name or "друг"
-    workflows = n8n.list_workflow_names()
-    n8n_hint = (
-        f"\n\nПодключено n8n-воркфлоу: {', '.join(f'`{w}`' for w in workflows)}"
-        if workflows
-        else ""
-    )
     await message.answer(
         f"Привет, {name}. Я Nataly — твой персональный ассистент.\n"
-        f"Просто напиши мне что-нибудь.{n8n_hint}"
+        "Просто напиши мне что-нибудь."
     )
 
 
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message) -> None:
-    _sessions.pop(message.from_user.id, None)
+    user_id = message.from_user.id
+    _sessions.pop(user_id, None)
+    _user_models.pop(user_id, None)
     await message.answer("История сессии очищена. Начинаем с чистого листа.")
 
 
@@ -293,80 +352,57 @@ async def cmd_reload_knowledge(message: Message) -> None:
     await message.answer(f"Готово. Добавлено новых фрагментов: {added}.")
 
 
-@dp.message(Command("reload_workflows"))
-async def cmd_reload_workflows(message: Message) -> None:
-    """Перезагрузка n8n_workflows.json и пересборка модели Gemini."""
-    global _gemini_model
-    await message.answer("Перезагружаю список n8n-воркфлоу...")
-    n8n.load_workflows()
-    _gemini_model = _build_model()
-    names = n8n.list_workflow_names()
-    if names:
-        await message.answer(
-            f"Готово. Загружено воркфлоу ({len(names)}):\n" +
-            "\n".join(f"• `{name}`" for name in names)
-        )
-    else:
-        await message.answer("Воркфлоу не найдены. Проверь `n8n_workflows.json`.")
+@dp.message(Command("journal_today"))
+async def cmd_journal_today(message: Message) -> None:
+    await message.answer("Собираю дневник за сегодня...")
+    date_str, content = await generate_daily_journal(message.from_user.id)
+    await message.answer(f"Дневник за {date_str} сохранён в Obsidian.\n\n{content[:1500]}")
 
 
-@dp.message(Command("workflows"))
-async def cmd_workflows(message: Message) -> None:
-    """Показать список доступных n8n-воркфлоу."""
-    names = n8n.list_workflow_names()
-    if not names:
-        await message.answer(
-            "Нет подключённых воркфлоу.\n"
-            "Создай `n8n_workflows.json` по образцу `n8n_workflows.json.example`."
-        )
-        return
-    await message.answer(
-        f"*Доступные n8n-воркфлоу* ({len(names)}):\n" +
-        "\n".join(f"• `{name}`" for name in names)
-    )
-
-
-@dp.message(Command("workflow"))
-async def cmd_workflow(message: Message) -> None:
+@dp.message(Command("model"))
+async def cmd_model(message: Message) -> None:
     """
-    Вручную запустить воркфлоу: /workflow <name> [json_payload]
-    Пример: /workflow send_email {"to": "me@example.com", "text": "Привет!"}
+    /model          — список доступных моделей
+    /model <ключ>   — переключить модель
     """
-    parts = (message.text or "").split(maxsplit=2)
-    if len(parts) < 2:
-        await message.answer("Использование: `/workflow <name> [json_payload]`")
+    user_id = message.from_user.id
+    parts = (message.text or "").split(maxsplit=1)
+    models = _available_models()
+    current = _get_user_model(user_id)
+
+    if len(parts) == 1:
+        if not models:
+            await message.answer("Доступных моделей нет. Проверь настройки API-ключей.")
+            return
+        lines = ["*Доступные модели:*"]
+        for key, cfg in models.items():
+            mark = " (текущая)" if key == current else ""
+            lines.append(f"- `{key}` — {cfg.get('title', '')}{mark}")
+        lines.append("\nЧтобы выбрать модель, напиши `/model <ключ>`.")
+        await message.answer("\n".join(lines))
         return
 
-    name = parts[1]
-    payload: dict = {}
-    if len(parts) == 3:
-        try:
-            payload = json.loads(parts[2])
-        except json.JSONDecodeError:
-            payload = {"data": parts[2]}
+    requested = parts[1].strip()
+    if requested not in models:
+        keys = ", ".join(f"`{k}`" for k in models)
+        await message.answer(f"Неизвестный ключ модели.\nДоступные: {keys}")
+        return
 
-    await message.answer(f"Запускаю воркфлоу `{name}`...")
-    result = await n8n.trigger_workflow(name, payload)
-    if result is None:
-        available = n8n.list_workflow_names()
-        hint = f"\nДоступные: {', '.join(f'`{w}`' for w in available)}" if available else ""
-        await message.answer(f"Воркфлоу `{name}` не найден.{hint}")
-    else:
-        status = result.pop("_http_status", "?")
-        body = json.dumps(result, ensure_ascii=False, indent=2)
-        await message.answer(f"HTTP {status}\n```json\n{body[:1500]}\n```")
+    _user_models[user_id] = requested
+    title = models[requested].get("title", requested)
+    await message.answer(f"Модель переключена на `{requested}` ({title}).")
 
 
 @dp.message(F.text)
 async def handle_message(message: Message) -> None:
     user_id = message.from_user.id
     user_text = message.text.strip()
-
     if not user_text:
         return
 
     await bot.send_chat_action(message.chat.id, "typing")
-    answer = await ask_gemini(user_id, user_text)
+
+    answer = await ask_chat_model(user_id, user_text)
 
     for chunk in _split_message(answer):
         await message.answer(chunk)
@@ -375,16 +411,13 @@ async def handle_message(message: Message) -> None:
 def _split_message(text: str, max_len: int = 4000) -> list[str]:
     if len(text) <= max_len:
         return [text]
-    parts = []
-    while text:
-        parts.append(text[:max_len])
-        text = text[max_len:]
-    return parts
+    return [text[i : i + max_len] for i in range(0, len(text), max_len)]
 
 
 # ---------------------------------------------------------------------------
 # Точка входа
 # ---------------------------------------------------------------------------
+
 
 async def main() -> None:
     global _gemini_model
@@ -392,20 +425,11 @@ async def main() -> None:
     logger.info("Инициализация базы знаний...")
     await asyncio.to_thread(memory.load_knowledge_base)
 
-    logger.info("Загрузка n8n-воркфлоу...")
-    n8n.load_workflows()
-
     logger.info("Сборка модели Gemini...")
-    _gemini_model = _build_model()
+    _gemini_model = _build_gemini_model()
 
-    logger.info("Запуск webhook-сервера...")
-    runner = await webhook_server.create_server(bot)
-
-    logger.info(f"Запуск бота (модель: {GEMINI_MODEL})...")
-    try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        await runner.cleanup()
+    logger.info("Запуск бота (модель: %s)...", GEMINI_MODEL)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":

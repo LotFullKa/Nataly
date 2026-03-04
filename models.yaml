@@ -1,0 +1,21 @@
+default_model: gemini-flash
+
+models:
+  gemini-flash:
+    title: "Google Gemini 2.5 Flash"
+    provider: "gemini"
+    model_name: "gemini-2.5-flash"
+    tier: "cheap"
+
+  claude-haiku:
+    title: "Anthropic Claude Haiku"
+    provider: "anthropic"
+    model_name: "claude-haiku-4-5"
+    tier: "cheap"
+  
+  claude-sonnet:
+    title: "Anthropic Claude Sonnet"
+    provider: "anthropic"
+    model_name: "claude-sonnet-4-6"
+    tier: "medium"
+
