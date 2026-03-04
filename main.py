@@ -17,6 +17,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from dotenv import load_dotenv
 
+import health
 import journal
 import llm_client
 import memory
@@ -235,8 +236,12 @@ def _split_message(text: str, max_len: int = 4000) -> list[str]:
 
 async def main() -> None:
     await llm_client.init()
+    health_runner = await health.start_health_server()
     logger.info("Запуск бота...")
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        await health_runner.cleanup()
 
 
 if __name__ == "__main__":

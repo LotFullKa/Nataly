@@ -5,6 +5,13 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - chroma_data:/app/chroma_db
       # Корпус знаний / Obsidian vault. Нужна запись, чтобы Наташа могла создавать файлы дневника.
