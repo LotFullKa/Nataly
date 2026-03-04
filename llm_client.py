@@ -17,7 +17,7 @@ import logging
 import os
 import uuid
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -417,7 +417,8 @@ async def _ask_claude(user_id: int, user_text: str) -> str:
 
 async def ask_chat(user_id: int, text: str) -> str:
     """
-    Основной диалоговый запрос. Сохраняет реплики в сессию и ChromaDB.
+    Основной диалоговый запрос (только текст).
+    Сохраняет реплики в сессию и ChromaDB.
     """
     model_key = get_user_model(user_id)
     provider = available_models().get(model_key, {}).get("provider", "gemini")
@@ -429,6 +430,86 @@ async def ask_chat(user_id: int, text: str) -> str:
 
     _append_to_session(user_id, text, answer)
     _save_turn_to_memory(user_id, text, answer)
+    return answer
+
+
+async def ask(
+    user_id: int,
+    text: str | None = None,
+    images: list[bytes] | None = None,
+    audio_bytes: bytes | None = None,
+    audio_mime: str = "audio/ogg",
+) -> str:
+    """
+    Единый мультимодальный вход. Собирает все модальности в один запрос к Gemini.
+    Для Anthropic — fallback на текст (описание изображений/аудио через Gemini).
+    """
+    model_key = get_user_model(user_id)
+    provider = available_models().get(model_key, {}).get("provider", "gemini")
+
+    # Для Anthropic пока поддерживаем только текст; если есть медиа — используем Gemini
+    if provider == "anthropic" and not images and not audio_bytes:
+        return await ask_chat(user_id, text or "")
+
+    if not _gemini_model:
+        return "Gemini не настроен. Проверь GEMINI_API_KEY."
+
+    parts: list[Any] = []
+
+    if images:
+        for img_data in images:
+            parts.append({"mime_type": "image/jpeg", "data": img_data})
+
+    if audio_bytes:
+        parts.append({"mime_type": audio_mime, "data": audio_bytes})
+
+    if text:
+        parts.append(text)
+    elif not parts:
+        return "Пустое сообщение — нечего обрабатывать."
+
+    if not text and images and not audio_bytes:
+        parts.append("Опиши, что на этом изображении. Если есть текст — приведи его.")
+    elif not text and audio_bytes and not images:
+        parts.append("Расшифруй эту аудиозапись и ответь на содержание.")
+
+    history = _memory_prefix(text or "", user_id) + _sessions[user_id]
+    chat = _gemini_model.start_chat(history=history)
+
+    try:
+        response = await asyncio.to_thread(chat.send_message, parts)
+
+        max_rounds = 5
+        for _ in range(max_rounds):
+            fc = response.candidates[0].content.parts[0]
+            if not hasattr(fc, "function_call") or not fc.function_call.name:
+                break
+            fn_name = fc.function_call.name
+            fn_args = dict(fc.function_call.args) if fc.function_call.args else {}
+            logger.info("Gemini вызвал инструмент: %s(%s)", fn_name, fn_args)
+            tool_result = await _execute_tool(fn_name, fn_args)
+            from google.protobuf.struct_pb2 import Struct
+            result_struct = Struct()
+            result_struct.update({"result": tool_result})
+            response = await asyncio.to_thread(
+                chat.send_message,
+                genai.protos.Part(
+                    function_response=genai.protos.FunctionResponse(
+                        name=fn_name, response=result_struct,
+                    )
+                ),
+            )
+
+        answer = _safe_gemini_text(response) or (
+            "Не получил текстовый ответ от модели. Попробуй перефразировать."
+        )
+    except Exception as e:
+        logger.error("Ошибка Gemini (мультимодальный): %s", e)
+        answer = "Произошла ошибка при обращении к модели. Попробуй ещё раз."
+
+    user_summary = text or "[медиа-сообщение]"
+    _append_to_session(user_id, user_summary, answer)
+    _save_turn_to_memory(user_id, user_summary, answer)
     return answer
 
 

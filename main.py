@@ -6,6 +6,7 @@ main.py — Telegram-бот Nataly (aiogram 3.x).
 """
 
 import asyncio
+import io
 import logging
 import os
 
@@ -119,6 +120,87 @@ async def cmd_add_task(message: Message) -> None:
     title = parts[1].strip()
     result = await llm_client.create_task(title)
     await message.answer(result)
+
+
+# ---------------------------------------------------------------------------
+# Мультимодальные хэндлеры
+# ---------------------------------------------------------------------------
+
+
+async def _download_file(file_id: str) -> bytes:
+    """Скачать файл из Telegram по file_id."""
+    file = await bot.get_file(file_id)
+    buf = io.BytesIO()
+    await bot.download_file(file.file_path, buf)
+    return buf.getvalue()
+
+
+@dp.message(F.voice)
+async def handle_voice(message: Message) -> None:
+    user_id = message.from_user.id
+    await bot.send_chat_action(message.chat.id, "typing")
+
+    audio_data = await _download_file(message.voice.file_id)
+    caption = message.caption or ""
+    answer = await llm_client.ask(
+        user_id, text=caption or None, audio_bytes=audio_data, audio_mime="audio/ogg"
+    )
+    for chunk in _split_message(answer):
+        await message.answer(chunk)
+
+
+@dp.message(F.audio)
+async def handle_audio(message: Message) -> None:
+    user_id = message.from_user.id
+    await bot.send_chat_action(message.chat.id, "typing")
+
+    audio_data = await _download_file(message.audio.file_id)
+    mime = message.audio.mime_type or "audio/mpeg"
+    caption = message.caption or ""
+    answer = await llm_client.ask(
+        user_id, text=caption or None, audio_bytes=audio_data, audio_mime=mime
+    )
+    for chunk in _split_message(answer):
+        await message.answer(chunk)
+
+
+@dp.message(F.photo)
+async def handle_photo(message: Message) -> None:
+    user_id = message.from_user.id
+    await bot.send_chat_action(message.chat.id, "typing")
+
+    photo = message.photo[-1]  # наибольшее разрешение
+    img_data = await _download_file(photo.file_id)
+    caption = message.caption or ""
+    answer = await llm_client.ask(user_id, text=caption or None, images=[img_data])
+    for chunk in _split_message(answer):
+        await message.answer(chunk)
+
+
+@dp.message(F.document)
+async def handle_document(message: Message) -> None:
+    user_id = message.from_user.id
+    mime = message.document.mime_type or ""
+    caption = message.caption or ""
+
+    if mime.startswith("image/"):
+        await bot.send_chat_action(message.chat.id, "typing")
+        img_data = await _download_file(message.document.file_id)
+        answer = await llm_client.ask(user_id, text=caption or None, images=[img_data])
+    elif mime.startswith("audio/"):
+        await bot.send_chat_action(message.chat.id, "typing")
+        audio_data = await _download_file(message.document.file_id)
+        answer = await llm_client.ask(
+            user_id, text=caption or None, audio_bytes=audio_data, audio_mime=mime
+        )
+    else:
+        answer = (
+            "Пока я умею обрабатывать только изображения, аудио и текст. "
+            "Этот тип файла я пока не поддерживаю."
+        )
+
+    for chunk in _split_message(answer):
+        await message.answer(chunk)
 
 
 # ---------------------------------------------------------------------------
