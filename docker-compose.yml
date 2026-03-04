@@ -10,6 +10,10 @@ services:
       # Корпус знаний / Obsidian vault. Нужна запись, чтобы Наташа могла создавать файлы дневника.
       - "${OBSIDIAN_VAULT_PATH:-./knowledge}:/app/obsidian-vault"
       - ./SOUL.md:/app/SOUL.md:ro
+      - ./models.yaml:/app/models.yaml:ro
+      # Google OAuth: client_secret + token storage
+      - ./client_secret.json:/app/client_secret.json:ro
+      - google_tokens:/app/google-tokens
       # SSH-ключи хоста (для git push сабмодуля obsidian-vault)
       - /home/kamil/.ssh:/root/.ssh:ro
     logging:
@@ -20,4 +24,6 @@ services:
 
 volumes:
   chroma_data:
+    driver: local
+  google_tokens:
     driver: local
