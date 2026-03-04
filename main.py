@@ -123,6 +123,24 @@ async def cmd_add_task(message: Message) -> None:
     await message.answer(result)
 
 
+@dp.message(Command("mail_digest"))
+async def cmd_mail_digest(message: Message) -> None:
+    await message.answer("Собираю дайджест последних писем...")
+    result = await llm_client.get_recent_emails()
+    await message.answer(result)
+
+
+@dp.message(Command("whois"))
+async def cmd_whois(message: Message) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Использование: `/whois Имя_или_email`")
+        return
+    query = parts[1].strip()
+    result = await llm_client.get_contact_info(query)
+    await message.answer(result)
+
+
 # ---------------------------------------------------------------------------
 # Мультимодальные хэндлеры
 # ---------------------------------------------------------------------------

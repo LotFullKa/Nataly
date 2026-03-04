@@ -127,12 +127,47 @@ _fn_list_tasks = FunctionDeclaration(
     parameters={"type": "object", "properties": {}},
 )
 
+_fn_get_recent_emails = FunctionDeclaration(
+    name="get_recent_emails",
+    description="Получить дайджест последних писем из Gmail (INBOX).",
+    parameters={
+        "type": "object",
+        "properties": {
+            "max_results": {
+                "type": "integer",
+                "description": "Максимальное количество писем (по умолчанию 10).",
+            },
+            "query": {
+                "type": "string",
+                "description": "Gmail search query, например \"is:unread\" (опционально).",
+            },
+        },
+    },
+)
+
+_fn_get_contact_info = FunctionDeclaration(
+    name="get_contact_info",
+    description="Найти контакт в Google Contacts по имени или email.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Имя, фамилия или email контакта.",
+            }
+        },
+        "required": ["query"],
+    },
+)
+
 _google_tools = Tool(
     function_declarations=[
         _fn_get_today_events,
         _fn_get_events_for_date,
         _fn_create_task,
         _fn_list_tasks,
+        _fn_get_recent_emails,
+        _fn_get_contact_info,
     ]
 )
 
@@ -140,7 +175,7 @@ _google_tools = Tool(
 async def _execute_tool(name: str, args: dict[str, Any]) -> str:
     """Выполнить инструмент по имени и вернуть текстовый результат."""
     try:
-        from services import google_calendar, google_tasks
+        from services import google_calendar, google_tasks, google_gmail, google_people
 
         if name == "get_today_events":
             events = await asyncio.to_thread(
@@ -189,6 +224,36 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str:
             ]
             return "Задачи:\n" + "\n".join(lines)
 
+        if name == "get_recent_emails":
+            max_results = int(args.get("max_results", 10) or 10)
+            query = args.get("query") or None
+            emails = await asyncio.to_thread(
+                google_gmail.list_recent_emails,
+                max_results,
+                query,
+            )
+            return google_gmail.format_digest(emails)
+
+        if name == "get_contact_info":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "Пустой запрос для поиска контакта."
+            contacts = await asyncio.to_thread(
+                google_people.search_contacts,
+                query,
+            )
+            if not contacts:
+                return f"Контакты по запросу \"{query}\" не найдены."
+            lines = []
+            for c in contacts:
+                parts = [c.name or "(без имени)"]
+                if c.email:
+                    parts.append(f"email: {c.email}")
+                if c.phone:
+                    parts.append(f"тел: {c.phone}")
+                lines.append(" — ".join(parts))
+            return "Найдены контакты:\n" + "\n".join(lines)
+
         return f"Неизвестный инструмент: {name}"
 
     except Exception as e:
@@ -209,6 +274,19 @@ async def create_task(title: str, notes: str | None = None, due_date: str | None
     if due_date:
         args["due_date"] = due_date
     return await _execute_tool("create_task", args)
+
+
+async def get_recent_emails(max_results: int = 10, query: str | None = None) -> str:
+    """Прямой вызов Gmail-дайджеста (для Telegram-команды /mail_digest)."""
+    args: dict[str, Any] = {"max_results": max_results}
+    if query:
+        args["query"] = query
+    return await _execute_tool("get_recent_emails", args)
+
+
+async def get_contact_info(query: str) -> str:
+    """Прямой вызов поиска контакта (для Telegram-команды /whois)."""
+    return await _execute_tool("get_contact_info", {"query": query})
 
 
 async def init() -> None:
