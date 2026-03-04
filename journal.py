@@ -9,7 +9,7 @@ journal.py — генерация и запись дневниковых зап�
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Tuple
 import subprocess
@@ -18,6 +18,32 @@ import logging
 import memory
 
 logger = logging.getLogger(__name__)
+
+
+async def generate_daily_journal(
+    user_id: int, target_date: date | None = None
+) -> tuple[str, str]:
+    """
+    Высокоуровневый API: собирает таймлайн, генерирует дневник через LLM,
+    записывает файл в Obsidian vault. Возвращает (date_str, content).
+    """
+    import llm_client  # отложенный импорт — разрыв циклической зависимости
+
+    date_str = target_date.isoformat() if target_date else None
+    date_str, timeline = build_daily_timeline(user_id, date_str)
+
+    if not timeline:
+        content = f"За {date_str} не было заметного диалога."
+        write_journal_file(date_str, content)
+        return date_str, content
+
+    prompt = build_journal_prompt(date_str, timeline)
+    content = await llm_client.generate_text(user_id, prompt)
+    if not content:
+        content = f"За {date_str} не удалось собрать содержательную запись."
+
+    write_journal_file(date_str, content)
+    return date_str, content
 
 
 def build_daily_timeline(user_id: int, target_date: str | None = None) -> Tuple[str, str]:
