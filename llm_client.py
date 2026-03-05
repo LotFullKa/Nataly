@@ -516,49 +516,209 @@ async def _ask_claude(user_id: int, user_text: str) -> str:
     if not _anthropic_client:
         return "Модель Anthropic не настроена. Проверь переменную ANTHROPIC_API_KEY."
 
-    messages: list[dict] = []
-
+    # Собираем историю так же, как раньше
+    base_messages: list[dict] = []
     for item in _memory_prefix(user_text, user_id):
         role = "user" if item["role"] == "user" else "assistant"
-        messages.append({"role": role, "content": item["parts"][0]})
+        base_messages.append(
+            {"role": role, "content": [{"type": "text", "text": item["parts"][0]}]}
+        )
 
     for item in _sessions[user_id]:
         role = "user" if item.get("role") == "user" else "assistant"
         text = " ".join(str(p) for p in (item.get("parts") or []))
         if text:
-            messages.append({"role": role, "content": text})
+            base_messages.append(
+                {"role": role, "content": [{"type": "text", "text": text}]}
+            )
 
-    messages.append({"role": "user", "content": user_text})
+    base_messages.append(
+        {"role": "user", "content": [{"type": "text", "text": user_text}]}
+    )
 
     model_key = get_user_model(user_id)
     model_cfg = SUPPORTED_MODELS.get(model_key, {})
     model_name = model_cfg.get("model_name", "claude-3-haiku-20240307")
 
-    anthropic_messages = [
-        {"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
-        for m in messages
+    # Описания инструментов для Anthropic (аналог _google_tools)
+    anthropic_tools = [
+        {
+            "name": "get_today_events",
+            "description": "Получить список событий из Google Calendar на сегодня.",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "get_events_for_date",
+            "description": "Получить события из Google Calendar на указанную дату.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "Дата в формате YYYY-MM-DD",
+                    }
+                },
+                "required": ["date"],
+            },
+        },
+        {
+            "name": "create_task",
+            "description": "Создать задачу в Google Tasks.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Название задачи",
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Описание / заметки (опционально)",
+                    },
+                    "due_date": {
+                        "type": "string",
+                        "description": "Дедлайн в формате YYYY-MM-DD (опционально)",
+                    },
+                },
+                "required": ["title"],
+            },
+        },
+        {
+            "name": "list_tasks",
+            "description": "Показать текущие задачи из Google Tasks.",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "get_recent_emails",
+            "description": "Получить дайджест последних писем из Gmail (INBOX).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Максимальное количество писем (по умолчанию 10).",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": 'Gmail search query, например "is:unread" (опционально).',
+                    },
+                },
+            },
+        },
+        {
+            "name": "get_contact_info",
+            "description": "Найти контакт в Google Contacts по имени или email.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Имя, фамилия или email контакта.",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "web_search",
+            "description": "Сделать веб-поиск по запросу пользователя через Tavily.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Поисковый запрос.",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Максимум источников (по умолчанию 5).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
     ]
 
+    messages = base_messages
+
     try:
-        response = await _anthropic_client.messages.create(
-            model=model_name,
-            max_tokens=1024,
-            system=_system_instruction(),
-            messages=anthropic_messages,
-        )
-        chunks = [
-            p.text
-            for p in (getattr(response, "content", []) or [])
-            if getattr(p, "type", None) == "text" and getattr(p, "text", None)
-        ]
-        answer = "\n".join(chunks).strip() or (
-            "Не получил текстовый ответ от модели Anthropic. Попробуй перефразировать."
-        )
+        max_rounds = 5
+        for _ in range(max_rounds):
+            response = await _anthropic_client.messages.create(
+                model=model_name,
+                max_tokens=1024,
+                system=_system_instruction(),
+                tools=anthropic_tools,
+                tool_choice="auto",
+                messages=messages,
+            )
+
+            content_blocks = getattr(response, "content", []) or []
+
+            # Добавляем ответ ассистента в историю
+            messages.append({"role": "assistant", "content": content_blocks})
+
+            # Ищем tool_use-блоки
+            tool_uses = []
+            for block in content_blocks:
+                block_type = getattr(block, "type", None) or (
+                    isinstance(block, dict) and block.get("type")
+                )
+                if block_type == "tool_use":
+                    tool_uses.append(block)
+
+            if not tool_uses:
+                # Нет вызовов инструментов — извлекаем текстовый ответ
+                chunks: list[str] = []
+                for b in content_blocks:
+                    b_type = getattr(b, "type", None) or (
+                        isinstance(b, dict) and b.get("type")
+                    )
+                    if b_type == "text":
+                        text = getattr(b, "text", None) or (
+                            isinstance(b, dict) and b.get("text")
+                        )
+                        if text:
+                            chunks.append(text)
+                answer = "\n".join(chunks).strip() or (
+                    "Не получил текстовый ответ от модели Anthropic. Попробуй перефразировать."
+                )
+                return answer
+
+            # Обрабатываем tool_use и добавляем результаты как tool_result
+            for tu in tool_uses:
+                name = getattr(tu, "name", None) or (
+                    isinstance(tu, dict) and tu.get("name")
+                )
+                tool_id = getattr(tu, "id", None) or (
+                    isinstance(tu, dict) and tu.get("id")
+                )
+                tool_input = getattr(tu, "input", None) or (
+                    isinstance(tu, dict) and tu.get("input")
+                ) or {}
+
+                logger.info("Claude вызвал инструмент: %s(%s)", name, tool_input)
+                result_text = await _execute_tool(str(name), dict(tool_input))
+
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_id,
+                                "content": result_text,
+                            }
+                        ],
+                    }
+                )
+
+        # Если вышли из цикла по лимиту — возвращаем последнее, что удалось собрать
+        return "Не удалось завершить цепочку инструментов Claude за разумное число шагов."
+
     except Exception as e:
         logger.error("Ошибка Anthropic: %s", e)
-        answer = "Произошла ошибка при обращении к модели Anthropic. Попробуй ещё раз."
-
-    return answer
+        return "Произошла ошибка при обращении к модели Anthropic. Попробуй ещё раз."
 
 
 # ---------------------------------------------------------------------------
