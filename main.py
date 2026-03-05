@@ -14,13 +14,14 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 from dotenv import load_dotenv
 
 import health
 import journal
 import llm_client
 import memory
+import bot_menu
 
 load_dotenv()
 
@@ -44,6 +45,17 @@ dp = Dispatcher()
 # ---------------------------------------------------------------------------
 
 
+def _current_model_line(user_id: int) -> str:
+    models = llm_client.available_models()
+    if not models:
+        return "Сейчас модели LLM не настроены. Проверь конфигурацию и API-ключи."
+
+    key = llm_client.get_user_model(user_id)
+    cfg = models.get(key, {})
+    title = cfg.get("title", "") or key
+    return f"Сейчас будет отвечать модель: `{key}` — {title}"
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     name = message.from_user.first_name or "друг"
@@ -51,6 +63,17 @@ async def cmd_start(message: Message) -> None:
         f"Привет, {name}. Я Nataly — твой персональный ассистент.\n"
         "Просто напиши мне что-нибудь."
     )
+
+
+@dp.message(Command("menu"))
+async def cmd_menu(message: Message) -> None:
+    user_id = message.from_user.id
+    text = (
+        "Главное меню Nataly.\n"
+        f"{_current_model_line(user_id)}\n\n"
+        "Выбери раздел:"
+    )
+    await message.answer(text, reply_markup=bot_menu.build_main_menu())
 
 
 @dp.message(Command("reset"))
@@ -151,6 +174,206 @@ async def cmd_web(message: Message) -> None:
     await message.answer("Ищу в интернете через Tavily...")
     result = await llm_client.web_search(query)
     await message.answer(result)
+
+
+@dp.callback_query(F.data.startswith("model:set:"))
+async def cb_model_set(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    data = callback.data or ""
+    parts = data.split(":", maxsplit=2)
+    if len(parts) != 3:
+        await callback.answer("Некорректный выбор модели.")
+        return
+
+    model_key = parts[2]
+    models = llm_client.available_models()
+
+    if model_key not in models:
+        await callback.answer("Эта модель сейчас недоступна. Обновляю список моделей.")
+        current_key = llm_client.get_user_model(user_id)
+        if not models:
+            await callback.message.edit_text(
+                "Модели LLM сейчас не настроены. Проверь конфигурацию и API-ключи."
+            )
+            return
+        cfg = models.get(current_key, {})
+        title = cfg.get("title", "") or current_key
+        text = (
+            "Подменю моделей LLM.\n"
+            f"Сейчас активна: `{current_key}` — {title}\n\n"
+            "Выбери модель из списка:"
+        )
+        kb = bot_menu.build_llm_menu(user_id, models, current_key)
+        await callback.message.edit_text(text, reply_markup=kb)
+        return
+
+    llm_client.set_user_model(user_id, model_key)
+    cfg = models.get(model_key, {})
+    title = cfg.get("title", "") or model_key
+    text = (
+        "Подменю моделей LLM.\n"
+        f"Сейчас активна: `{model_key}` — {title}\n\n"
+        "Выбери модель из списка:"
+    )
+    kb = bot_menu.build_llm_menu(user_id, models, model_key)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer(f"Модель переключена на {title}.")
+
+
+@dp.callback_query(F.data == "action:today_events")
+async def cb_today_events(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer("Загружаю события на сегодня...")
+    result = await llm_client.get_today_events()
+    await callback.message.answer(result)
+
+
+@dp.callback_query(F.data == "action:mail_digest")
+async def cb_mail_digest(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer("Собираю дайджест последних писем...")
+    result = await llm_client.get_recent_emails()
+    await callback.message.answer(result)
+
+
+@dp.callback_query(F.data == "action:journal_today")
+async def cb_journal_today(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    await callback.answer()
+    await callback.message.answer("Собираю дневник за сегодня...")
+    date_str, content = await journal.generate_daily_journal(user_id)
+    await callback.message.answer(
+        f"Дневник за {date_str} сохранён в Obsidian.\n\n{content[:1500]}"
+    )
+
+
+@dp.callback_query(F.data == "action:reload_knowledge")
+async def cb_reload_knowledge(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer("Загружаю базу знаний...")
+    added = await asyncio.to_thread(memory.load_knowledge_base)
+    await callback.message.answer(f"Готово. Добавлено новых фрагментов: {added}.")
+
+
+@dp.callback_query(F.data == "action:reset_session")
+async def cb_reset_session(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    llm_client.reset_session(user_id)
+    await callback.answer()
+    await callback.message.answer(
+        "История сессии очищена. Начинаем с чистого листа."
+    )
+
+
+@dp.callback_query(F.data == "hint:add_task")
+async def cb_hint_add_task(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer(
+        "Чтобы добавить задачу, напиши:\n`/add_task Название задачи`"
+    )
+
+
+@dp.callback_query(F.data == "hint:whois")
+async def cb_hint_whois(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer(
+        "Чтобы найти контакт, напиши:\n`/whois Имя_или_email`"
+    )
+
+
+@dp.callback_query(F.data == "hint:web")
+async def cb_hint_web(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer(
+        "Чтобы сделать веб-поиск, напиши:\n`/web запрос в интернет`"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Inline-меню и callback-хэндлеры
+# ---------------------------------------------------------------------------
+
+
+@dp.callback_query(F.data == "menu:main")
+async def cb_menu_main(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    text = (
+        "Главное меню Nataly.\n"
+        f"{_current_model_line(user_id)}\n\n"
+        "Выбери раздел:"
+    )
+    await callback.message.edit_text(text, reply_markup=bot_menu.build_main_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:llm")
+async def cb_menu_llm(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    models = llm_client.available_models()
+    if not models:
+        await callback.message.edit_text(
+            "Модели LLM сейчас не настроены. Проверь конфигурацию и API-ключи."
+        )
+        await callback.answer()
+        return
+
+    current_key = llm_client.get_user_model(user_id)
+    cfg = models.get(current_key, {})
+    title = cfg.get("title", "") or current_key
+    text = (
+        "Подменю моделей LLM.\n"
+        f"Сейчас активна: `{current_key}` — {title}\n\n"
+        "Выбери модель из списка:"
+    )
+    kb = bot_menu.build_llm_menu(user_id, models, current_key)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:calendar")
+async def cb_menu_calendar(callback: CallbackQuery) -> None:
+    text = (
+        "Календарь и задачи.\n"
+        "Можно посмотреть события на сегодня и узнать, как добавлять задачи."
+    )
+    await callback.message.edit_text(text, reply_markup=bot_menu.build_calendar_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:mail")
+async def cb_menu_mail(callback: CallbackQuery) -> None:
+    text = (
+        "Почта и контакты.\n"
+        "Здесь можно собрать дайджест писем и узнать, как искать контакты."
+    )
+    await callback.message.edit_text(text, reply_markup=bot_menu.build_mail_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:journal")
+async def cb_menu_journal(callback: CallbackQuery) -> None:
+    text = (
+        "Дневник и знания.\n"
+        "Собери дневник за сегодня и обнови базу знаний."
+    )
+    await callback.message.edit_text(text, reply_markup=bot_menu.build_journal_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:service")
+async def cb_menu_service(callback: CallbackQuery) -> None:
+    text = (
+        "Сервисные действия.\n"
+        "Здесь можно сбросить сессию или закрыть меню."
+    )
+    await callback.message.edit_text(text, reply_markup=bot_menu.build_service_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "menu:close")
+async def cb_menu_close(callback: CallbackQuery) -> None:
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Меню скрыто.")
 
 
 # ---------------------------------------------------------------------------
