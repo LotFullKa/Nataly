@@ -87,16 +87,23 @@ def _tools_guide() -> str:
     )
 
 
+def _system_instruction() -> str:
+    """
+    Общая системная инструкция для любых моделей (Gemini, Claude):
+    SOUL.md + блок про инструменты и ReAct.
+    """
+    return f"{_load_soul()}\n\n---\n[TOOLS]\n{_tools_guide()}"
+
+
 # ---------------------------------------------------------------------------
 # Инициализация
 # ---------------------------------------------------------------------------
 
 
 def _build_gemini_model() -> genai.GenerativeModel:
-    system_instruction = f"{_load_soul()}\n\n---\n[TOOLS]\n{_tools_guide()}"
     return genai.GenerativeModel(
         model_name=GEMINI_MODEL,
-        system_instruction=system_instruction,
+        system_instruction=_system_instruction(),
         tools=[_google_tools],
     )
 
@@ -536,7 +543,7 @@ async def _ask_claude(user_id: int, user_text: str) -> str:
         response = await _anthropic_client.messages.create(
             model=model_name,
             max_tokens=1024,
-            system=_load_soul(),
+            system=_system_instruction(),
             messages=anthropic_messages,
         )
         chunks = [
@@ -676,7 +683,7 @@ async def generate_text(user_id: int, prompt: str) -> str:
             response = await _anthropic_client.messages.create(
                 model=model_name,
                 max_tokens=1024,
-                system=_load_soul(),
+                system=_system_instruction(),
                 messages=[
                     {"role": "user", "content": [{"type": "text", "text": prompt}]}
                 ],
