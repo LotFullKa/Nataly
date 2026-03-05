@@ -66,15 +66,37 @@ def _load_soul() -> str:
     return SOUL_PATH.read_text(encoding="utf-8")
 
 
+def _tools_guide() -> str:
+    """
+    Описание поведения ReAct и доступных инструментов.
+    Добавляется к системной инструкции SOUL.md.
+    """
+    return (
+        "У тебя есть доступ к инструментам Python. Используй их в стиле ReAct:\n"
+        "- Сначала оцени, хватает ли тебе текущих знаний, чтобы ответить.\n"
+        "- Если нужны внешние данные или действия — выбери подходящий инструмент и вызови его.\n"
+        "- После получения результата сделай выводы и дай итоговый ответ пользователю.\n"
+        "- Не описывай свои внутренние шаги размышлений, отвечай спокойно и по делу.\n\n"
+        "Инструменты:\n"
+        "- Календарь: get_today_events, get_events_for_date.\n"
+        "- Задачи: create_task, list_tasks.\n"
+        "- Почта: get_recent_emails (Gmail INBOX).\n"
+        "- Контакты: get_contact_info (Google Contacts).\n"
+        "- Веб-поиск: web_search (Tavily, актуальный интернет).\n"
+        "Выбирай инструменты только тогда, когда они действительно помогают ответить на вопрос.\n"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Инициализация
 # ---------------------------------------------------------------------------
 
 
 def _build_gemini_model() -> genai.GenerativeModel:
+    system_instruction = f"{_load_soul()}\n\n---\n[TOOLS]\n{_tools_guide()}"
     return genai.GenerativeModel(
         model_name=GEMINI_MODEL,
-        system_instruction=_load_soul(),
+        system_instruction=system_instruction,
         tools=[_google_tools],
     )
 
